@@ -1,12 +1,12 @@
 # SNOWSKY DISC firmware 2.73 vs 2.57
 
-**2.73 implements a native application launcher, not a plug-in interface.** The stock file browser recognizes a directory on the TF card containing `app.json` and an executable. Installing registers the path. Launching stops the stock UI and player, runs the app under a dedicated supervisor, and starts the stock pair again on exit. The new `libdisc_hw.so.1` exposes 18 functions for audio hardware, keys, screen, touch power and battery telemetry. It does **not** draw a UI or stream PCM for the app.
+Firmware 2.73 runs native Linux apps from the microSD card. Opening an app stops the stock player and UI. Both restart when the app exits.
 
-Other major changes: a separate charging screen before normal startup, a custom system background, new network decoder and FFmpeg capabilities, reworked playback and remote-control paths, and changes to both DAC drivers and battery-current reporting. **QPlay and Roon are explicitly gated off in the stock mode selectors**, despite new QPlay UI assets and substantial Roon work.
+[App manifest](#app-manifest) · [Launch sequence](#launch-sequence) · [Hardware API](#hardware-api) · [Kernel](#kernel) · [Playback](#playback) · [Streaming](#streaming)
 
-This is a static comparison of the published firmware, not a vendor SDK or a hardware test. The manifest rules, launch behavior and hardware calls below come from code paths, not just string matches. Where only diagnostics, assets or library support were found, that distinction is explicit. Addresses refer to **2.73** unless marked otherwise: virtual addresses for executables, ELF-relative values for shared libraries, and offsets into the decompressed kernel for kernel functions. Names for stripped routines describe their behavior, not recovered source names.
+Static analysis of the two OTAs. Unless noted, addresses refer to 2.73: virtual addresses in executables, ELF offsets in libraries and offsets in the decompressed kernel.
 
-## 1. Evidence and scope
+## Firmware images
 
 | Component | 2.57 | 2.73 |
 |---|---|---|
@@ -20,114 +20,62 @@ This is a static comparison of the published firmware, not a vendor SDK or a har
 | `/usr/bin/mq_ui` | 4,584,456 bytes | 4,682,988 bytes |
 | `/usr/bin/mq_player` | 4,601,368 bytes | 4,932,120 bytes |
 
-Comparing the two trees directly gives **52 paths: 5 added, 47 modified, none deleted**. The five additions are `S22chargeanim`, `charge_anim`, `libdisc_hw.so.1`, `qplay_icon.png` and `batter_charge.png`. No new SDK headers, build system, sample application, app bundle or separate launcher executable appear in the tree. Git does not preserve SquashFS ownership, most permission bits, device nodes or empty directories.
+The rootfs diff covers 52 paths: 47 modified, 5 added, none deleted. The additions are `S22chargeanim`, `charge_anim`, `libdisc_hw.so.1`, `qplay_icon.png` and `batter_charge.png`.
 
-The main kernels are **outside** those trees. I reconstructed both from FiiO's [2.57 main OTA](https://discpick.fiio.net/v257/main_os/ota_v257/manifest.sha256) and [2.73 main OTA](https://discpick.fiio.net/v273/main_os/ota_v273/manifest.sha256), verified each assembled image against the decrypted `ota_update.in.enc`, decompressed the embedded gzip payload and compared its MIPS code and symbol tables. Recovery equality is based on the image records in the [2.57](https://discpick.fiio.net/v257/recovery/ota_v18/ota_update.in.enc) and [2.73](https://discpick.fiio.net/v273/recovery/ota_v18/ota_update.in.enc) recovery manifests, not on encrypted chunk filenames.
+## App manifest
 
-## 2. The app format and installation model
-
-### A minimal package
-
-An illustrative layout on the card, as seen by the device:
-
-```text
-/tmp/sdcard/Apps/Meter/
-├── app.json
-├── meter
-└── icon.png
-```
+The file browser looks for `app.json` in the current directory under `/tmp/sdcard/`. The smallest app consists of two files: an executable named `hello` and this manifest:
 
 ```json
 {
   "schema_version": 1,
-  "name": "Meter",
-  "executable": "meter",
-  "icon": "icon.png",
-  "audio_mode": "self",
-  "power_manage": "y",
-  "long_press_exit": "y"
+  "executable": "hello"
 }
 ```
 
-Only `schema_version` and `executable` are required. `Apps/Meter` is illustrative, **not** a required hierarchy. This example matches the parser; it has not been installed on a physical DISC. The `app.json` shipped under `/usr/project/config/ui/set_menu/` is a translated **stock menu**, not an example of this manifest.
+`mq_ui` checks the filename at `0x45bd5c` and parses the manifest at `0x43515c`. Keys are case-sensitive. The file must contain one complete JSON object, 1–4,096 bytes, with no embedded NUL.
 
-### Exact parser contract
-
-The file-browser view checks the current directory under `/tmp/sdcard` for a regular file named exactly `app.json` (`mq_ui` `0x45bd5c`, confirmation around `0x45bc74`). The parser at `0x43515c` accepts **1–4,096 bytes**, reads precisely the file length, checks EOF, rejects embedded NUL bytes and requires a complete JSON parse. Lookup is case-sensitive (`0x4a53ac` → `0x4a5238`).
-
-| Field | Accepted value | Omission or invalid input |
+| Field | Accepted value | Default |
 |---|---|---|
-| `schema_version` | JSON **number** equal to `1` | Missing, another value or the string `"1"` fails installation. |
-| `executable` | A single filename, 1–127 bytes, characters `A–Z a–z 0–9 . _ -` only; not `.` or `..` | Required. No paths, arguments or whitespace. Must resolve to an executable regular file beside the manifest. |
-| `name` | Nonempty string, at most 127 **bytes**, no CR or LF | Missing or invalid falls back to the executable filename. |
-| `icon` | Sibling filename ending in lowercase `.png`, with a nonempty stem; no slash, CR or LF | Optional. A bad name is ignored; unreadable or unsuitable artwork does not make the executable invalid. |
-| `audio_mode` | String `"self"` or `"managed"` | Default `"self"`; other values fail. |
-| `power_manage` | String `"y"` or `"n"` | Default `"y"`; JSON booleans and numbers fail. |
-| `long_press_exit` | String `"y"` or `"n"` | Default `"y"`; same strict string check. |
+| `schema_version` | Number `1`, not the string `"1"` | Required |
+| `executable` | Filename, 1–127 bytes, `[A-Za-z0-9._-]` only, excluding `.` and `..` | Required |
+| `name` | 1–127 bytes, no CR or LF | Executable filename |
+| `icon` | Filename ending in lowercase `.png` | No custom icon |
+| `audio_mode` | `"self"` or `"managed"` | `"self"` |
+| `power_manage` | `"y"` or `"n"` | `"y"` |
+| `long_press_exit` | `"y"` or `"n"` | `"y"` |
 
-The UI builds sibling paths in a 4,096-byte buffer. The manifest and executable must already be canonical, absolute paths beginning `/tmp/sdcard/`, without CR/LF. It compares `realpath()` with the supplied path, checks file type and tests read or execute access as appropriate (`0x434fa0`, `0x435094`). A symlink or a nested executable path is not a substitute. The parser does not require an ID, version string, author, argument list or SDK identifier. No interpretation of extra fields was found in the install path.
+Keep the executable and optional icon beside `app.json`. Paths must match `realpath()`, fit in 4,095 bytes and contain no CR or LF. The executable needs execute permission. Symlinks and nested executable paths fail validation (`0x434fa0`, `0x435094`).
 
-**Icon limit:** `0x435f54` checks a readable canonical regular file, **≤262,144 bytes**, a PNG signature, a 13-byte `IHDR` and width and height **each 1–180 pixels**. The dimensions need not be equal. The launcher also checks the image decoder's reported dimensions. This is separate from the 360 × 360 system-background importer.
+Invalid names and icons fall back to their defaults. Invalid `audio_mode`, `power_manage` or `long_press_exit` values fail installation. The icon reader (`0x435f54`) checks the PNG signature, 13-byte `IHDR`, file size (≤256 KiB) and dimensions (1–180 pixels per side).
 
-### What “install” actually saves
+### Installation
 
-- The browser offers “Install this app?” and reports success with “Open it from the home screen.” The stock home view allocates **five built-in entries plus the registry length** (`0x433ec4`). The translated sixth label is not a one-app limit. No fixed app-count cap was found in the registration routine.
-- `0x435c6c` uses the **absolute executable path** as the identity. Reinstalling that path replaces its entry; a different path appends another. Changing only the display name does not create a new identity.
-- `/usr/data/fiio/third_party_apps.json` is a JSON **array**. Each record contains `path`, `name`, optional `icon` (absolute path), and booleans `self_audio`, `power_manage`, `long_press_exit`. These are **not** the input manifest's field types. `managed` becomes `self_audio: false`.
-- The reader and writer enforce a **1 MiB** registry size ceiling. Updates use a temporary file, `fsync`, close and rename (`0x434df8`, `0x435a34`). If the array file is absent, `0x4356fc` understands an older single-entry `/usr/data/fiio/third_party_app` text record and attempts to recover metadata from the sibling manifest. This is evidence of compatibility code, not proof that 2.57 offered this feature.
-- “App management” removes an entry, **not the card files** (`0x435de8`, `0x45e204`). The home launcher reads the stored options and rechecks the executable, not the entire manifest. Reinstall after changing manifest fields. Removing or moving the card files can leave a visible but unavailable entry.
+`mq_ui` stores an array in `/usr/data/fiio/third_party_apps.json`. Each record contains `path`, `name`, optional `icon` and three booleans: `self_audio`, `power_manage`, `long_press_exit`. `managed` maps to `self_audio: false`.
 
-## 3. What happens when an app runs
+- The absolute executable path identifies the app. Reinstalling updates that entry; a different path adds one (`0x435c6c`).
+- The launcher uses the saved options. Reinstall after editing `app.json`. Uninstalling removes the entry but leaves the card files intact (`0x435de8`).
+- The home screen allocates five built-in entries plus one per app (`0x433ec4`). The registry has a 1 MiB limit, not a fixed app count.
+- Updates use a temporary file, `fsync` and rename (`0x434df8`, `0x435a34`). If the registry is missing, `0x4356fc` tries the older single-entry file `/usr/data/fiio/third_party_app`.
 
-The source of truth for the process handoff is [2.73 `fiio_init.sh`](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/project/fiio_init.sh#L40-L192), compared with [2.57](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/ba9c31044da775113190afd9ec4cfc1724a3258a/usr/project/fiio_init.sh). The existing `S98FIIO` starts this script. The other half is in [`mq_ui`](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/bin/mq_ui) `0x43611c` and [`mq_player`](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/bin/mq_player) `0x52d700`.
+## Launch sequence
 
-```mermaid
-sequenceDiagram
-    participant UI as Stock mq_ui
-    participant Init as fiio_init.sh
-    participant Player as Stock mq_player
-    participant Host as New mq_player --app
-    participant App as Card executable
-    UI->>Init: Publish validated launch request
-    Init->>Init: Check card, path and options
-    Init->>UI: Stop
-    Init->>Player: Stop
-    Init->>Host: Start in app directory
-    Host->>Host: Prepare selected hardware services
-    Host->>App: fork and execl
-    loop While app is active
-        Init->>Init: Feed watchdog
-        Host->>Host: Check child, optional keys and charging
-    end
-    App-->>Host: Exit, or session is stopped
-    Host->>Host: Clean up process group and hardware handles
-    Host-->>Init: Session status
-    Init->>UI: Start with third_party_return
-    Init->>Player: Start normal player
-```
+1. [`mq_ui`](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/bin/mq_ui) (`0x43611c`) publishes `/run/fiio-apps/launch` using a temporary file and `link()`. The four lines are the absolute executable path, audio mode, `power_manage` and `long_press_exit`. A pending request cannot be overwritten.
+2. [`fiio_init.sh`](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/project/fiio_init.sh#L40-L192) checks the mount, directory and executable, then stops the stock UI and player by PID. It also stops `udhcpc`, `wpa_supplicant`, `curl`, `wget`, `bluetoothd`, `bluealsa` and `brcm_patchram_plus`.
+3. The script changes to the app directory and starts a new [`mq_player`](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/bin/mq_player) as the host. For the example above: `mq_player --app ./hello self y y`. The host (`0x52d700`) calls `execl(path, path, NULL)`. The app receives only `argv[0]`, not the host options. Relative asset paths work; the app directory is not in `LD_LIBRARY_PATH`.
+4. The script feeds the watchdog. The host monitors the child with `waitid` and handles the selected services below. On exit it sends `SIGTERM` to the app's process group, then `SIGKILL` after up to one second. The child also requests `SIGKILL` if the host dies.
+5. The script logs the result to `/usr/data/fiio/log/process_failed.txt` and restarts the stock pair. `FIIO_UI_STARTUP_REASON=third_party_return` skips the boot animation (`mq_ui` `0x495544`).
 
-### Supervisor and process contract
+### Host options
 
-1. The UI writes four newline-terminated fields: absolute executable path, audio mode, power-management flag, long-press flag. It creates a temporary file in `/run/fiio-apps`, then uses `link()` to publish `launch` without replacing a pending request. This is a one-request handoff, not a persistent queue. The startup script creates the directory with mode `0700` and clears stale requests.
-2. The script checks the card mount, physical directory and executable again. It tracks the actual UI/player child PIDs rather than relying on the old process-name checks and five-second poll. It sends `TERM`, allows up to ten 50 ms waits, then uses `KILL` and reaps the processes. It also stops `udhcpc`, `wpa_supplicant`, `curl`, `wget`, `bluetoothd`, `bluealsa` and `brcm_patchram_plus`. **Do not assume stock playback, Bluetooth or Wi-Fi management survives the transition.** This does not establish that the network interface itself is down.
-3. In the app directory it runs `mq_player --app ./<filename> self|managed y|n y|n`. These arguments are for the **host**. The actual child gets `execl(path, path, NULL)`: only `argv[0]`, normally `./meter` in the example. Resolve assets relative to the app directory. The script's library search path is `/usr/lib:/usr/lib/pulseaudio/:/usr/data/lib:/usr/data/lib/ffmpeg`; it does not add the app directory.
-4. The child starts its own process group and requests `SIGKILL` on host death. The host tracks it with `waitid`, handles `SIGINT`/`SIGTERM`, and on teardown signals the **group** with `SIGTERM`, waits up to roughly one second and follows with `SIGKILL`. Keep the main process alive and save state promptly; do not rely on background workers surviving the main process.
-5. The outer script feeds the watchdog while the session runs and logs failures/status to `/usr/data/fiio/log/process_failed.txt`. It restarts the pair even after a failed app session. `FIIO_UI_STARTUP_REASON=third_party_return` bypasses the normal opening animation (`mq_ui` `0x495544`); ordinary startup uses `boot`. This variable belongs to the **stock UI**, not the card app.
+- **`audio_mode: "self"`** skips audio setup. Use it for silent apps or direct DAC control.
+- **`audio_mode: "managed"`** sets `FIIO_APP_AUDIO_MODE=managed` in the child. The host routes `LO3_MUX` to `LI11`, sets both DACs to rate index 2 and attenuation 72, then unmutes them. It prepares and **closes** playback PCM `hw:0,3` before launching the app: stereo, 48 kHz, S32_LE, two 1,920-frame periods. The app still has to open a stream and write samples (`0x5275b0`).
+- **`power_manage: "y"`** selects USB-C sink mode, disables OTG and checks input and charging about every 330 ms. `SYSCONFIG.CHARGE_PROTECT` in `/usr/data/fiio/db/sysconfig.db` controls the 80% limit. An unreadable setting enables the limit. Runtime failures trigger a retry after 5 s (`0x524390`, `0x524100`).
+- **`long_press_exit: "y"`** returns to stock on `(EV_KEY, 264, 1)` from `x2000_key`. With `"n"`, provide an exit control in the app.
 
-### What the three options control
+Failure to initialize a requested service can prevent launch.
 
-| Option | Observed behavior in `mq_player` |
-|---|---|
-| `audio_mode: "self"` | Skips the host's DAC/PCM setup. Appropriate for a silent tool or an app that takes control of the audio hardware itself. The child path does **not** explicitly set `FIIO_APP_AUDIO_MODE=self`. |
-| `audio_mode: "managed"` | Host prepares the route, both DACs and a PCM test configuration before the fork. It sets `FIIO_APP_AUDIO_MODE=managed` in the child. Failure during preparation aborts the launch. |
-| `power_manage: "y"` | Host takes charge of USB-C sink/charging management. Initialization failure can abort launch. It is not a general display-sleep API. `"n"` skips this service, not the outer watchdog. |
-| `long_press_exit: "y"` | Host finds the `x2000_key` evdev device. A press event `(EV_KEY, 264, 1)` ends the session and returns to stock. Failure to open the listener prevents launch. `"n"` skips that listener; the app needs its own usable exit path. |
-
-**Managed audio is preparation, not a sound server.** At `0x5275b0` the host opens TinyALSA mixer card 0, sets `LO3_MUX` to `LI11` (DMA3 → I²S3), opens `/dev/cs43131` and `/dev/cs43131c`, programs rate index 2 and attenuation byte `0x48` on both, then unmutes. It opens playback `hw:0,3`, two channels, 48,000 Hz, 1,920 frames per period, two periods, TinyALSA format **7**. The installed `libtinyalsa.so.1.1.1` maps that value to ALSA format **10**, signed 32-bit little-endian. The host calls `pcm_prepare` and **closes the PCM before executing the app**. It retains the DAC descriptors until teardown (`0x52754c`). The application must still supply audio samples through its own stream. Do not equate this initial configuration with the full hardware rate list below.
-
-**Charging while an app is running.** `0x524390` reads `CHARGE_PROTECT` from row 1 of `SYSCONFIG` in `/usr/data/fiio/db/sysconfig.db`. If unavailable, it defaults to the 80% limit. It opens the SGM41513 charger, AW35615 USB-C controller and ADC, switches to sink mode and disables OTG. `0x524100` checks USB presence, ADC >500 in driver units and, when protection is active, battery capacity <80%. The host polls the child/input with a 100 ms timeout, schedules charge checks at about 330 ms and retries failed runtime initialization after about 5 s. These are separate from the early-boot charger in section 6.
-
-## 4. Native development reference
+## Hardware API
 
 ### Target ABI
 
@@ -139,68 +87,61 @@ sequenceDiagram
 | Kernel compiler banner | Ingenic GCC 7.2.0, `xburst2(fp64)+glibc2.29`; evidence for the target, not a requirement to use that exact compiler |
 | New library | [`/usr/lib/libdisc_hw.so.1`](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/lib/libdisc_hw.so.1), 15,596 bytes, SONAME `libdisc_hw.so.1`, needs `libtinyalsa.so.1` and `libc.so.6` |
 
-**Build implication:** a generic `mipsel` compiler alone does not establish compatibility. Check the compiler's sysroot and `readelf -h -A -l` output for the ABI above. GCC target options corresponding to the observed attributes include `-EL -mips32r2 -mabi=32 -mhard-float -mfp64 -mnan=2008`; they cannot turn an incompatible libc into a matching one. The tree has the versioned hardware library but no `libdisc_hw.so` linker symlink. GNU ld can select the exact file with `-l:libdisc_hw.so.1` in a matching development sysroot. Neither stock executable lists it as a dependency. Its placement and API suggest an app-facing library; the firmware does not identify a public SDK revision.
+Use `-EL -mips32r2 -mabi=32 -mhard-float -mfp64 -mnan=2008` with a matching sysroot. Link with `-l:libdisc_hw.so.1`; there is no unversioned symlink.
 
-### Reconstructed `libdisc_hw.so.1` ABI
+[`disc_hw.h`](https://github.com/linuxct/snowsky-disc-sdk/blob/main/include/disc_hw.h) declares all 18 exports. Names are exact; C types are inferred. Unless noted, calls return 0 or a negative MIPS errno. The tables omit the `disc_hw_` prefix.
 
-The following are inferred C declarations, **not a vendor header**. The exported names and offsets are exact. `disc_audio` is a local name for an opaque handle; argument names, source-level typedefs, some signedness and enum labels are not recoverable. All scalar arguments and outputs shown are 32-bit. Functions return `0` on success or a negative target errno unless noted.
+### DACs
 
-```c
-typedef struct disc_audio disc_audio;
+| Export | Offset | Behavior |
+|---|---|---|
+| `audio_open` | `0x1b18` | Takes `/run/disc-hw-audio.lock` or returns `-EBUSY`. Powers up **unmuted** at attenuation 72/72. |
+| `audio_close` | `0x1a4c` | Releases descriptors and handle. Does not explicitly mute, power off or restore the mixer. |
+| `audio_set_attenuation` | `0x14ac` | Independent raw bytes 0–255 for `/dev/cs43131` and `/dev/cs43131c`. Channel order and dB scale unconfirmed. |
+| `audio_set_mute` | `0x1558` | 1 mutes, 0 unmutes. |
+| `audio_set_rate` | `0x1600` | Same rate list as `audio_open`. |
+| `audio_set_filter` | `0x175c` | Indices 0–5 map to `00 80 c0 40 20 02` hex. |
+| `audio_set_dre` | `0x18a4` | 0/1 on the primary DAC. |
+| `audio_set_power` | `0x1938` | Powering back on restores cached settings but leaves the DACs muted. |
 
-int  disc_hw_audio_open(disc_audio **out, int hz);                   /* 0x1b18 */
-void disc_hw_audio_close(disc_audio *h);                             /* 0x1a4c */
-int  disc_hw_audio_set_attenuation(disc_audio *h, unsigned a,
-                                  unsigned b);                      /* 0x14ac */
-int  disc_hw_audio_set_mute(disc_audio *h, int mute);                /* 0x1558 */
-int  disc_hw_audio_set_rate(disc_audio *h, int hz);                  /* 0x1600 */
-int  disc_hw_audio_set_filter(disc_audio *h, unsigned index);        /* 0x175c */
-int  disc_hw_audio_set_dre(disc_audio *h, int enable);               /* 0x18a4 */
-int  disc_hw_audio_set_power(disc_audio *h, int on);                 /* 0x1938 */
-int  disc_hw_backlight_get(unsigned *pct);                           /* 0x1e08 */
-int  disc_hw_backlight_set(unsigned pct);                            /* 0x1ef0 */
-int  disc_hw_battery_current_raw(int *out);                          /* 0x2088 */
-int  disc_hw_battery_voltage_uv(int *out);                           /* 0x20ac */
-int  disc_hw_battery_temperature_decic(int *out);                    /* 0x20d0 */
-int  disc_hw_touch_set_awake(int awake);                             /* 0x20f4 */
-int  disc_hw_screen_set(unsigned pct);                               /* 0x214c */
-int  disc_hw_keys_open(void);                                        /* 0x22dc */
-int  disc_hw_keys_read(int fd, unsigned *code, int *value);           /* 0x2504 */
-int  disc_hw_key_from_code(unsigned code);                           /* 0x2620 */
-```
+Rate indices 1–8 (`0x3338`): 44.1, 48, 88.2, 96, 176.4, 192, 352.8 and 384 kHz. Rate and filter changes mute both DACs, then restore the previous mute state on success. A failed write can leave one DAC updated and the pair muted. Controls other than power return `-EHOSTDOWN` (MIPS `-147`) while powered off.
 
-#### DAC control
+<details>
+<summary>DAC ioctl values</summary>
 
-- `audio_open` clears the output pointer, validates the requested rate, allocates a 28-byte context and takes a nonblocking exclusive lock on `/run/disc-hw-audio.lock`. A competing library user gets `-EBUSY`. It selects the same mixer route as managed mode. **Open powers up and unmutes** at raw attenuation `72,72`. Treat the initial volume as hardware-specific; do not assume silence. The library does not open a PCM playback stream.
-- Rate indices 1–8 in order (`0x3338`): **44,100; 48,000; 88,200; 96,000; 176,400; 192,000; 352,800; 384,000 Hz**. Both open and set-rate enforce this list. It does not imply DSD or 768 kHz support through this API.
-- Attenuations `a` and `b` are independent bytes, **0–255**, sent to the primary and secondary DAC respectively. Physical left/right assignment and dB conversion were not established. Filter indices `0…5` map in order to `00 80 c0 40 20 02` hex (`0x3330`). The library does not name the filters. DRE is a `0/1` control on the primary.
-- Rate/filter changes mute first and restore the previous mute state on success. A failure can leave the pair muted or partially updated. Power-on after explicit power-off replays cached settings and **leaves the hardware muted**. Explicitly unmute when ready. `audio_close(NULL)` is harmless; normal close releases descriptors and memory, without an explicit mute, power-off or mixer restore. Serialize calls on one handle.
-- Useful error cases: `-EINVAL` for bad ranges, rates or required pointers, `-ENODEV` for missing mixer/control, `-ENOMEM` for allocation failure, and `-EHOSTDOWN` (MIPS `-147`) for ordinary controls while powered off. Use the return value; host-machine errno numbers are not necessarily the target's.
+Helper `0x112c` uses `0x20004d30` for power-up, `0x20004d2f` for power-down and `0x20004d2d`/`0x20004d2e` for mute/unmute. Byte requests share prefix `0x80014d`: suffixes `38/3c` receive 3 then 0, `34/36` the rate index, `29/32` zero, `2d/42` and `2f/44` the two attenuation settings, `46` DRE and `3e/40` the filter.
 
-For matching library calls to kernel traces, initialization helper `0x112c` uses primary power-up `0x20004d30`, power-down `0x20004d2f`, mute/unmute `0x20004d2d`/`0x20004d2e`. Byte requests share prefix `0x80014d`: suffixes `38/3c` receive 3 then 0, `34/36` the rate index, `29/32` zero, `2d/42` and `2f/44` the two attenuation settings, `46` DRE, `3e/40` the filter. Filter and DRE start uncached, not forced to a particular value. These describe the 2.73 implementation, not a promise of stable driver ABI.
+</details>
 
-#### Screen, input and battery
+### Display, battery and input
 
-- `backlight_get/set` use `/sys/class/backlight/backlight/{brightness,max_brightness}`. Percent is 0–100; writes round `(max × pct + 50) / 100` down to an integer, with minimum raw 1 for a positive percentage. This controls brightness, not touch or panel power.
-- `screen_set(0)` saves brightness, sets it to zero and switches off `/dev/lcd_st77916`, attempting brightness rollback on failure. `screen_set(1…100)` powers the panel, waits 100 ms and sets brightness. `touch_set_awake(0/1)` separately sleeps/wakes `/dev/cst816t`. Panel requests are `0x2000ef01/02`, touch requests `0x2000ef03/04`.
-- The stock UI configures **360 × 360** at `0x403dbc`. It queries `/dev/fb0` for fixed and variable screen parameters, maps the framebuffer, uses page flips and waits for vsync (`0x5792f0`). New diagnostics say DISC flushing stops if double buffering is unavailable or page flip/vsync fails. Query geometry, stride and pixel format rather than deriving them from image files.
-- Touch coordinates come from the evdev device named `cst816t`, **not** the touch-power API. Stock code resolves the event number and opens `/dev/input/event%d`. It handles `ABS_X/Y`, `ABS_MT_POSITION_X/Y`, tracking ID and touch/button events (`0x57a020`, `0x57a1d0`). No exported window management, rendering, gesture or touch-coordinate functions were found in `libdisc_hw`.
-- `keys_open()` finds the exact evdev name `x2000_key` and returns a **nonnegative fd** opened read-only, nonblocking and close-on-exec. The caller closes it. `keys_read` consumes 16-byte target events, skips non-`EV_KEY`, returns **1** for an event, `-EAGAIN` when drained and `-EIO` on EOF/short reads. It passes through Linux values 0/1/2 for release/press/repeat. `key_from_code` returns the logical family, or 0 for an unknown code.
+| Export | Offset | Behavior |
+|---|---|---|
+| `backlight_get`, `backlight_set` | `0x1e08`, `0x1ef0` | 0–100% via `/sys/class/backlight/backlight/{brightness,max_brightness}`. Positive settings write at least 1. |
+| `screen_set` | `0x214c` | 0 blanks the backlight and turns off `/dev/lcd_st77916`. 1–100 powers on, waits 100 ms and sets brightness. |
+| `touch_set_awake` | `0x20f4` | Sleeps or wakes `/dev/cst816t` independently of the panel. |
+| `battery_current_raw` | `0x2088` | Signed `current_now`; scaling changed in 2.73. |
+| `battery_voltage_uv`, `battery_temperature_decic` | `0x20ac`, `0x20d0` | `voltage_now` in µV and `temp` in tenths of °C. |
+| `keys_open` | `0x22dc` | Returns a nonblocking fd for `x2000_key`. Close it after use. |
+| `keys_read` | `0x2504` | Returns 1 for an `EV_KEY` event, `-EAGAIN` when drained, `-EIO` on EOF or a short read. Values 0/1/2 mean release/press/repeat. |
+| `key_from_code` | `0x2620` | Returns a logical button ID, or 0 for an unknown code. |
 
-| Logical ID | Physical button | Codes grouped by the library | Long-press code emitted by kernel timer |
+Battery files live under `/sys/class/power_supply/cw221X-bat/`. Read `capacity` directly for percentage.
+
+The library does not draw or report touch coordinates. `mq_ui` uses a 360 × 360 framebuffer at `/dev/fb0` (`0x403dbc`, `0x5792f0`). It reads stride and pixel format from the driver, flips pages and waits for vsync. In 2.73 it stops flushing if double buffering or synchronization fails. Touch events come from the `cst816t` evdev device (`0x57a020`, `0x57a1d0`).
+
+| Logical ID | Physical button | Raw codes | Long press |
 |---|---|---|---|
 | 1 | Power | 259, 264, 265 | 264 |
 | 2 | Play | 250, 268, 269 | 268 |
 | 3 | Volume down | 252, 262, 267 | 262 |
 | 4 | Volume up | 251, 263, 266 | 263 |
 
-The ID table is at library `0x32e0`. Physical names come from cross-checking `key_probe` (`0x4958b4`, GPIO labels `power_up_key`, `vol_up_key`, `vol_down_key`, `play_key`) with `keys_long_press_timer` (`0x4950b4`) and `key_work_handler` (`0x4952dc`). The timer emits dedicated codes; the app host does **not** time a standard `KEY_POWER` event itself. Preserve the raw code if gesture distinctions matter.
+The mappings come from library table `0x32e0` and kernel functions `key_probe` (`0x4958b4`), `keys_long_press_timer` (`0x4950b4`) and `key_work_handler` (`0x4952dc`). Use the raw code to distinguish gestures.
 
-- Battery accessors read decimal values from `/sys/class/power_supply/cw221X-bat/{current_now,voltage_now,temp}`. Voltage and temperature API names specify µV and tenths of °C. Current is deliberately named **raw**; see the changed kernel arithmetic below. No exported charge-percentage getter exists. The stock programs read `capacity` separately.
+## Kernel
 
-## 5. Changes below the rootfs: Linux and drivers
-
-Both `xImage` files have a U-Boot header naming `Linux-4.4.94`, load and entry address `0x80f00000`, and different data CRCs. The wrapper says uncompressed but contains a self-decompressing kernel with gzip at file offset `0x4260`. Both unpack to **10,170,640 bytes** and contain **53,223 kallsyms entries**. The symbol names are effectively stable; comparing functions by name rather than by raw file offset exposes changes that a version-string comparison misses.
+Both [2.57](https://discpick.fiio.net/v257/main_os/ota_v257/manifest.sha256) and [2.73](https://discpick.fiio.net/v273/main_os/ota_v273/manifest.sha256) ship Linux 4.4.94. Each `xImage` contains a gzip payload at offset `0x4260` that decompresses to 10,170,640 bytes with 53,223 kernel symbols.
 
 | Kernel routine | 2.57 → 2.73 | Consequence |
 |---|---|---|
@@ -208,60 +149,42 @@ Both `xImage` files have a U-Boot header naming `Linux-4.4.94`, load and entry a
 | `cs43131c_ioctl` | 1,104 → 1,144 bytes; `0x483f0c` | Matching checks on the second DAC, including propagation of failed register writes in paths that previously continued. |
 | `cw_get_current` | Same 204-byte span; `0x484f3c` → `0x484fe0` | Arithmetic and scaling changed substantially despite identical function length. |
 
-The CW221x driver still reads a signed 16-bit measurement and selects a factor of 1,600 or 3,815 according to the chip firmware field. For a valid reading `r` and factor `k`, the old code divides `r × k` by 2,000 and then by 1,000. The new code multiplies `r × k` by 1,000 **before** signed division by 2,000. Integer division truncates toward zero. The property getter returns the cached current field directly. For example, `r = 100`, `k = 1600` yields **0 vs 80,000**. This is a change in reported units/precision, not evidence that the hardware draws more current. Do not reuse a 2.57 display conversion without testing sign and scale against a meter.
+The CW221x driver applies a factor `k` of 1,600 or 3,815 to a signed 16-bit reading `r`. In 2.57 it computed `(r × k / 2000) / 1000`; in 2.73 it computes `(r × k × 1000) / 2000`. With integer truncation, `r = 100` and `k = 1600` now give 80,000 instead of 0. This changes the reported current, not the physical draw.
 
-The external Broadcom `module_driver/bcmdhd.ko` is a different case: only the 20-byte build ID and nine compilation date/time bytes changed. The driver still identifies as `101.10.591.91.40 (20241105-1)(fe3ee42)` with the same 4.4.94 MIPS32_R2 vermagic. `lib/firmware/wifi_bcm/BCM43438_A1.cal` and `nvram_ap6212a.txt` differ only in line endings in the published trees. No evidence of radio retuning there.
+## Charging before boot
 
-## 6. Charging before normal boot
+On shutdown, `mq_player` (`0x5261b0`) writes `/usr/data/power_off_mark`. Its presence starts [`charge_anim`](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/bin/charge_anim) through [`S22chargeanim`](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/etc/init.d/S22chargeanim) before `S98FIIO`. A nonzero value enables the 80% charge limit. The script removes the marker when the program returns.
 
-New [`S22chargeanim`](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/etc/init.d/S22chargeanim) runs synchronously before `S98FIIO` if `/usr/data/power_off_mark` exists. `mq_player` (`0x5261b0`) writes a numeric flag at shutdown; the **existence** of the file selects the early boot path, while the **value** selects the charge limit. The script redirects `/usr/bin/charge_anim` output to `/usr/data/charge_anim.log` and removes the marker when the program returns.
+- At startup, the program waits 1.5 s for USB input and an ADC reading above 500. Without a charger, normal boot continues.
+- During charging, it checks capacity and temperature once per second. It disables charging outside 0–55 °C or when the temperature is unavailable.
+- The display follows `SCREEN_ROT`, uses the new `batter_charge.png` and blanks after 30 s. Holding the button for about 2 s resumes boot. Disconnecting the charger starts a 5 s shutdown countdown.
 
-The new [1,671,556-byte program](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/bin/charge_anim) has its own display and power loop (`0x40143c`, `0x401e94`, `0x401fd0`):
+## Playback
 
-- It selects USB-C sink mode and waits up to about **1.5 s** for input, sampling at 50 ms intervals. It checks both the USB controller and ADC >500. Failure to detect a charger at entry returns to the boot sequence; that is distinct from losing a charger during the animation.
-- During charging it samples capacity and temperature about once per second. It gates charging on input presence, temperature **0–550 deci-°C** inclusive, and capacity below 80% when the marker is nonzero. Separate messages cover temperature too low/high, unavailable temperature and an unresponsive charger.
-- It reads `SCREEN_ROT` from `sysconfig.db`, draws on `/dev/fb0` and uses the new 29 × 48 RGBA `batter_charge.png` with existing battery images. The display has a roughly 30 s timeout. A sustained GPIO button press of about 2 s exits the loop to normal startup. Losing input during the session starts a **five-second** countdown, then disables charging, blanks the display and invokes power-off.
+### UI and USB
 
-This is a Linux userspace charging mode, not a replacement recovery image or evidence of a bootloader update.
+- **System background:** the picker accepts PNG, JPG, JPEG and BMP. `mq_player` (`0x4a2c6c`) converts the image to 360 × 360 and saves `/usr/data/fiio/system_background.png`. The adjacent `.conf` stores the custom-background flag and black overlay percentage (0–100, default 40).
+- **Menus:** [11 locales](https://github.com/linuxct/snowsky-disc-firmware-archive/tree/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/project/config/ui/set_menu) gain “Third-party app” and a USB connection prompt. English “Category” becomes “Library”.
+- **USB storage:** the player refuses storage mode if the card fails to unmount (`0x524964`). USB audio now checks `/proc/asound/card%d/stream%d` rather than assuming stream 0 and cancels startup if the requested mode changes.
+- **ADB:** new Chinese status messages distinguish startup, success and failure. The player adds FunctionFS and USB controller binding checks. `adbd` already shipped in 2.57.
 
-## 7. UI, library and playback changes
+### Library and player
 
-### Background, settings and USB
-
-- **System background** now offers Default, Custom, Choose image and Black overlay. `mq_ui` `0x48b208` lists directories and case-insensitive `.png`, `.jpg`, `.jpeg`, `.bmp` files. Empty/unreadable files have separate errors. `mq_player` `0x4a2c6c` converts to **360 × 360**, writes a temporary file and renames it to `/usr/data/fiio/system_background.png`. Internal errors name a JPEG writer, so the extension alone does not establish the on-disk encoding.
-- `/usr/data/fiio/system_background.conf` stores two decimal integers: custom enabled `0/1` and overlay `0…100`. `0x48b94c` checks the image is readable and maps the percentage to 8-bit opacity. The compiled initial overlay value is **40%**. This is distinct from lock-screen artwork.
-- The [menu resources](https://github.com/linuxct/snowsky-disc-firmware-archive/tree/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/project/config/ui/set_menu) add “Third-party app” after Streaming in all 11 locale blocks. English “Category” becomes “Library” in `app.json` and `classify_playlist.json`. `others.json` adds “Please connect the USB device” and translations. The binary also contains app management, install/uninstall and wallpaper messages outside these resource files.
-- New Chinese UI text includes **Enable ADB**, starting/enabled, player-not-executed and daemon-not-started statuses, and a USB debugging prompt. `mq_player` adds FunctionFS mount and USB device-controller binding handling. `adbd` and gadget code already existed in 2.57. The text is evidence of new UI/status handling, **not** proof that debugging is available by default or exposed in every retail menu.
-- `mq_player` `0x524964` explicitly refuses mass-storage mode after a failed TF unmount. Mount-table checks, storage sync/unmount errors, PC/phone reporting, UAC readiness replies and cancellation when the requested mode changes are new. USB playback inspects `/proc/asound/card%d/stream%d` instead of assuming stream 0, tracks supported rates/channels and logs input bits, output bits and native mode (`0x49acd0`, `0x49b248`, `0x49d2ec`). No new maximum DAC rate follows from these changes.
-
-### Library and playback engine
-
-The following deltas are visible in `mq_player`'s new SQL, calls, protocol fields and error paths. They establish what the code handles, not measured speed or audio-quality improvements.
-
-| Area | Evidence and likely user-visible effect |
+| Area | Change in 2.73 |
 |---|---|
-| Library grouping and sorting | New queries use `COALESCE(ALBUM_ARTIST, ARTIST)`, artist+album and genre filters, counts and paginated `LIMIT/OFFSET`. Disc and track numbers of zero sort after known numbers, then title/name sort codes break ties. This matters for compilations and multidisc albums. |
-| Indexing and playlists | Savepoints and rollback paths for `fiio_media_scan` (`0x47f19c`), `fiio_song_batch`, `fiio_custom_add` and `fiio_custom_delete`. Path matching distinguishes CUE, ISO, M3U and track. Conditional playlist name/path updates avoid rewriting equal values. |
-| Resume | A dedicated `play_memory_worker` tracks storage/playback ownership, cancellation and NAS recovery. Saved state includes M3U status alongside CUE, ISO, NAS, position and track. The UI has a bounded wait for boot song information. |
-| Metadata | A separate `/proc/self/exe --fiio-media-info` probe returns tagged `FIIO_MEDIA_INFO_V1` output (`0x46a20c`). Diagnostics identify stage, elapsed time and NAS context. New serialization fields include ReplayGain track/album gain and peak, CUE text, artwork/lyric lengths, sample rate, channel count and bit depth. Fields do not by themselves prove ReplayGain processing. |
-| Cover lookup | Apple/iTunes search already existed. New templates vary entity and limit and omit the former `explicit=false`. The code references storefronts, artist/album/title matching, an ICU Traditional→Simplified Han transform, a search budget, and distinct no-match, lookup and load failures. Cover writes use temporary names. |
-| Seek, handoff and output | New diagnostics distinguish quiescing workers/output, dropping or silencing queued PCM, resetting the sample-rate converter and retaining buffers/progress on failed seek. Late next-track handoffs can be rejected. Unavailable outputs can leave playback stopped rather than retrying endlessly; Bluetooth switching remembers whether playback was already stopped. |
-| EQ | New multi-preset name get/set handlers, range/hex validation, `EQ NAME` UI text and custom-name persistence. Invalid PEQ filter types fall back to peak. There are new sample-limit checks, buffer allocation failure paths and resume-after-EQ-change diagnostics. |
+| Sorting | New queries group by `COALESCE(ALBUM_ARTIST, ARTIST)` and sort by disc, track, then title or filename. Zero disc and track numbers sort last. This applies to library queries, not necessarily the file browser. |
+| Scans and playlists | SQLite savepoints and rollback for scans, song batches and custom playlist edits. Path matching distinguishes CUE, ISO, M3U and track. |
+| Resume | A dedicated worker waits for storage and playback ownership. Saved state now includes M3U status. The UI limits how long it waits for song metadata. |
+| Metadata | A separate `--fiio-media-info` process emits `FIIO_MEDIA_INFO_V1` records (`0x46a20c`). New fields include ReplayGain track/album gain and peak, CUE text, artwork and lyric sizes. |
+| Artwork | iTunes searches vary entity and limit, drop `explicit=false` and compare artist, album and title across storefronts. The code includes Traditional-to-Simplified Chinese normalization. |
+| Playback | New error paths preserve progress on failed seeks, reject late gapless handoffs and stop retries when output is unavailable. Bluetooth output switching remembers whether playback was stopped. |
+| EQ | Multiple preset names can be read and written together. Invalid PEQ filter types fall back to peak. |
 
-## 8. New decoder capabilities, with limits
+## Decoders
 
-### FFmpeg and FiiO decoding
+FFmpeg remains at 4.2.2. The new build adds AC-3 and E-AC-3 decoders, Matroska/WebM, HLS and MPEG-TS demuxers, AAC-LATM and AC-3 parsers, the `crypto` protocol and `av_lzo1x_decode`. It has no registered video decoder or standalone AC-3 demuxer. HLS SAMPLE-AES is unsupported.
 
-The embedded FFmpeg build remains **4.2.2**. Configuration and registration tables in `libavcodec.so.58.54.100` and `libavformat.so.58.29.100` show the following changes:
-
-| Added | Important distinction |
-|---|---|
-| AC-3 and E-AC-3 decoders | No standalone AC-3 demuxer found. A decoder alone does not make every file extension browsable. |
-| Matroska/WebM, HLS and MPEG-TS demuxers | Audio extraction is plausible. No registered video decoders, raw MPEG-TS or WebM DASH demuxer found. This is not a video player announcement. |
-| AAC-LATM and AC-3 parsers, `crypto` protocol | AAC-LATM decoding, HTTP(S), TLS, Opus, DSD/DST already existed. The HLS code explicitly reports SAMPLE-AES unsupported. |
-| `av_lzo1x_decode` in `libavutil.so.56.31.100` | Additional decompression support, not a new audio codec. |
-
-[`libfiio_decoder.so`](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/lib/libfiio_decoder.so) grows from **50,788 to 67,408 bytes**. It now exports a separate network decoder:
+[`libfiio_decoder.so`](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/lib/libfiio_decoder.so) grows from 50,788 to 67,408 bytes and adds five network functions. The stock player does not directly import them.
 
 | Entry | ELF value | Recovered role |
 |---|---|---|
@@ -271,20 +194,17 @@ The embedded FFmpeg build remains **4.2.2**. Configuration and registration tabl
 | `FiioNetworkGetMetadata` | `0xd4a8` | Title, artist, album, codec and bitrate lookup. |
 | `FiioNetworkClose` | `0xd778` | Release the handle and associated decoder state. |
 
-Open supplies FFmpeg with `protocol_whitelist=http,https,tcp,tls,crypto`, `tls_verify=1`, the existing `/etc/ssl/certs/ca-certificates.crt`, default `rw_timeout=5000000` µs, `reconnect=1`, `reconnect_streamed=0`, `reconnect_at_eof=0` and `reconnect_delay_max=2`. **The stock `mq_player` does not directly import the five `FiioNetwork*` symbols.** This is a real library capability, not evidence of a new retail streaming service or a supported public app ABI.
+`FiioNetworkOpen` allows `http,https,tcp,tls,crypto`, verifies TLS with `/etc/ssl/certs/ca-certificates.crt` and defaults to a 5 s I/O timeout. Reconnect is enabled except for streamed inputs and EOF, with a maximum delay of 2 s.
 
-Other decoder changes:
+- New exports: `AudioCodecNetInitOnce`, `AudioCodecWarmUp`, `AudioDecodeGetSampleRate`, `FreeAudioMediaInfo`.
+- `GetAudioMediaInfo` expands its result from 88 to 92 bytes for the APE compression level (1,000–5,000).
+- `AudioCodecGetPicSkipSize` and `AudioCodecSetPicSkipSize` disappear. The Ogg packet limit drops from 8 to 3 MiB. With picture skipping enabled, `libavformat` rejects `METADATA_BLOCK_PICTURE` tags whose estimated decoded size exceeds 1,500,000 bytes (`0x744e8`).
 
-- Adds `AudioCodecNetInitOnce`, `AudioCodecWarmUp`, `AudioDecodeGetSampleRate` and `FreeAudioMediaInfo`. Warm-up prepares formats/codecs/resampling and advises mapped executable pages.
-- `GetAudioMediaInfo` grows its result allocation from 88 to 92 bytes and records APE compression levels 1,000–5,000 in steps of 1,000. Do not assume the old private struct layout is a stable API.
-- Removes `AudioCodecGetPicSkipSize` and `AudioCodecSetPicSkipSize`. Ordinary metadata paths can skip picture data and record its size separately. Ogg packet rejection threshold changes **8 → 3 MiB**. With picture skipping active, `libavformat` rejects estimated decoded `METADATA_BLOCK_PICTURE` sizes **over 1,500,000 bytes** before copying the tag (`0x744e8`). Large embedded covers are worth testing on upgrade.
-- `libswresample.so.3.5.100` and `libfdk-aac.so.2.0.1` retain exported function names/sizes and code-section sizes. Build flags/date strings changed; no demonstrated new resampler or FDK-AAC behavior. `libavdevice` and `libavfilter` are unchanged.
+## Streaming
 
-## 9. Remote control, streaming and storage
+### QPlay and Roon
 
-### QPlay and Roon: substantial work, explicit gate
-
-QPlay code was already in 2.57. Version 2.73 adds an 86 × 23 RGBA [QPlay icon](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/project/config/img/apps/qplay/qplay_icon.png), `qplay_cur_list.c` UI paths, queue pagination and publication, current track/index, SQ/HQ indicators, lyric and queue validation and a pipe-service thread. But the new player contains **three independent mode checks**:
+**The stock player disables both modes.** All three checks log `QPlay/ROON temporarily disabled`.
 
 | `mq_player` routine | Effect |
 |---|---|
@@ -292,13 +212,14 @@ QPlay code was already in 2.57. Version 2.73 adds an 86 × 23 RGBA [QPlay icon](
 | `0x533104`, `player_handle_set_input_mode` | Rejects input mode 9 or 13. |
 | `0x5342b8`, `player_handle_set_work_mode_status` | Rejects work mode 7 or 8. |
 
-All three diagnostics say `QPlay/ROON temporarily disabled`. This establishes the behavior of those stock paths, not which service each number denotes, or why the vendor disabled them.
+QPlay gains an [icon](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/project/config/img/apps/qplay/qplay_icon.png), a queue view, pagination, SQ/HQ indicators and lyric validation.
 
-All nine [Roon profiles](https://github.com/linuxct/snowsky-disc-firmware-archive/tree/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/project/config/roon) change `auto_name` from `FiiO Roon` to `SNOWSKY Roon`. The eight non-null outputs change `type` from `fiio` to `SNOWSKY` and add a `code_signing_keys` public-key entry named `fiio_20260327`. Only `configure_384_dop` also changes `vendor` from `FiiO` to `SNOWSKY`. `configure_null` changes name only. Version `0.5.9`, format declarations, DSD mode and maximum rate, MQA declarations and Ethernet offsets stay the same.
+All nine [Roon profiles](https://github.com/linuxct/snowsky-disc-firmware-archive/tree/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/project/config/roon) rename `FiiO Roon` to `SNOWSKY Roon`. The eight non-null outputs change `type` to `SNOWSKY` and add a RAAT public key named `fiio_20260327`. Only `configure_384_dop` changes `vendor`. `libroon.so` adds `start_roon_controlled` (`0xfaa0`) to register keys and allow a callback to cancel startup. These keys apply to Roon, not third-party apps.
 
-`libroon.so` adds `start_roon_controlled` (`0xfaa0`), now imported by the player. It reads key entries, checks the public-key string length and uses the existing RAAT key-registration API. A callback can gate startup; `start_roon` wraps the new routine without a callback. Stop now locks and checks running state. These are **Roon** settings, not app-manifest signing requirements or evidence of certification.
+<details>
+<summary>Roon WLAN synchronization offsets (ms)</summary>
 
-**WLAN synchronization offsets**, in milliseconds converted from `wlan_sync_offset_ns`. “Other” covers `configure_48`, `configure_96`, `configure_192_{d2p,dop}`, `configure_384_d2p` and `configure_768_{d2p,dop}`. Values in a cell follow the rate order in that row.
+“Other” covers the seven non-null profiles besides `configure_384_dop`. Ethernet offsets, format declarations and DSD limits are unchanged.
 
 | Format / rate order (kHz for PCM/MQA) | 2.57 other | 2.73 other | 2.57 `384_dop` | 2.73 `384_dop` |
 |---|---|---|---|---|
@@ -310,42 +231,44 @@ All nine [Roon profiles](https://github.com/linuxct/snowsky-disc-firmware-archiv
 | MQA 44.1 / 48 | 303 / 65 | 524 / 78 | 303 / 65 | 480 / 277 |
 | MQA Core 88.2 / 96 | 141 / 63 | 266 / 135 | 141 / 63 | 283 / 133 |
 
-PCM 705.6/768 and DSD256/512 remain at 63 ms. These are configured compensation values, not measured latency.
+PCM 705.6/768 and DSD256/512 remain at 63 ms.
+
+</details>
 
 ### FiiO Link, NAS, AirPlay and DLNA
 
-- **FiiO Link:** older socket-loop diagnostics disappear from `mq_ui`. The player has a multi-client Link implementation with TCP, WebSocket `/link`, UDP discovery and mDNS `_fiio-link._tcp`. Discovery fields advertise device, MAC, TCP port, WebSocket port and protocol (`0x4ae530`, `0x510630`). New paths track per-client queues, heartbeat/pong timeouts, framing, resynchronization and disconnect reasons. This is a transport change, not the first appearance of FiiO Link.
-- **Remote browsing:** new list-version responses cover current, custom, favorite, media, directory, NAS and wallpaper lists. Headers include `X-Browse-Cache`, `X-Cover-Cache`, start/total/mark positions and `Retry-After`. Replies distinguish catalog updates, changed playback and busy/unavailable directory, cover or media work. This supports cached and paginated clients without assuming that every request sees the same library snapshot.
-- **NAS:** new `nas_operation.c` paths separate scan completion, cache validity, cancellation, mount ownership and unmount cleanup. SMB checks whether an existing mount matches the requested account; NFS and SMB have explicit timeout/transfer-size handling. The code can retain previous playback after a failed probe, and reports incomplete unmounts rather than assuming success. NAS configuration queries now include ordered pages and deletion by ID.
-- **AirPlay:** RTSP request-size and setup-wait checks, player ownership, FLUSH sequence/timestamp tracking, old-packet rejection, packet-gap rebuffering and queued PCM replacement/silencing are visible. DACP pause commands track generations and confirmation. A failed output resume can retain the paused session. These are code paths, not a claim of AirPlay 2 support.
-- **DLNA/UPnP:** new transport/next-URI replacement, metadata publication, play-mode and transport-action handling, phone-to-device volume mapping, seek/cancellation and renderer error paths. Avahi code now distinguishes daemon loss, registration/collision and client recreation, including bounded restart attempts.
+- **FiiO Link:** `mq_player` supports multiple clients over TCP and WebSocket `/link`, with UDP and mDNS `_fiio-link._tcp` discovery. New responses include list versions, pagination, cache status and `Retry-After` when the catalog is busy.
+- **NAS:** scans track cache validity and cancellation. SMB checks whether a mount belongs to the requested account. Failed probes can preserve playback; incomplete unmounts are reported.
+- **AirPlay:** FLUSH tracks packet sequence and timestamp. The player rejects stale packets, re-buffers after gaps and can retain a paused session if output fails to resume.
+- **DLNA:** revised next-URI handling, metadata updates, transport actions, seek cancellation and phone-to-device volume mapping.
+- **Avahi:** the player can restart the daemon and re-register services. `avahi_threaded_poll_start` now treats any nonzero `pthread_create` return as failure, not just negative values.
 
-## 10. Bluetooth and remaining changed files
+## Bluetooth
 
-### Bluetooth paths that changed behavior
+- The player preloads firmware, waits for the BlueZ adapter, monitors D-Bus service ownership and can restart the stack after losing a dependency.
+- `fiio_bluetoothctl` replaces `bluetoothctl info` text parsing with an A2DP profile request (30 s limit) and a BlueALSA receive PCM check (2 s). Volume setup now searches for the matching stream instead of taking the first one.
+- `bluealsa-aplay`, `bluealsa-cli`, `bluealsa-rfcomm` and both ALSA plug-ins check for an exact `OK` reply. Capture Resume and Drop time out after 5 s. Playback still waits indefinitely. The `bluealsa` daemon and `libbluealsa_play.so` are unchanged.
 
-- The player's new firmware worker discovers the platform rfkill device, preloads firmware, waits for the BlueZ adapter, watches D-Bus service ownership and can rebuild the stack when dependencies disappear. Logs separate sink capture, source metadata, reconnect cancellation, teardown and temporary PCM `EPIPE` from permanent playback failure.
-- `fiio_bluetoothctl` changes saved-device A2DP reconnect from parsing `bluetoothctl info` output to a bounded Audio Source profile request and verification of the matching BlueALSA receive PCM (`0x416858`, command helper `0x427b44`). Limits are 30 s and 2 s respectively. Initial volume setup (`0x40f734`) now scans multiple PCM lines, skips if the receive stream is absent and retries errors up to three times one second apart. Unmute and `127 127` are unchanged.
-- `bluealsa-aplay`, `bluealsa-cli`, `bluealsa-rfcomm` and both `usr/lib/alsa-lib/libasound_module_{ctl,pcm}_bluealsa.so` plug-ins have revised control transport. The plug-ins export `bluealsa_dbus_pcm_ctrl_send_timeout`. The helper checks poll results and requires the exact two-byte `OK` response. The PCM plug-in's **capture** Resume and Drop paths use **5,000 ms** (`0x7234`, `0x70fc`); playback and the legacy wrapper retain indefinite waits. Stop errors now propagate. `bluealsa` itself and `libbluealsa_play.so` are byte-identical; client version remains 4.0.0.
-- `libavahi-common.so.3.5.4` fixes thread-start error handling at `avahi_threaded_poll_start` (`0x7704`): the old code tested `pthread_create() < 0`; the new code treats any nonzero return as failure, sets `errno` and returns `-1`.
+## OTA and system files
 
-### OTA and system maintenance
+[OTA configuration](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/etc/ota_info) still points to [FiiO's user update feed](https://discpick.fiio.net/ota_patch_user.json). `mq_player` (`0x4f9d14`) accepts 1–65,536 bytes, renames the temporary download to `/usr/data/fiio/ota_patch.json` and reads `last_version`, `new_version` and `patch_url`.
 
-The [OTA settings](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/etc/ota_info) still use `https://discpick.fiio.net` and a user build. The duplicate `type=user` line is gone. `etc/product_version/version.in` changes `MAIN_OS_VER` 257 → 273, not `RECOVERY_OS_VER`. `usr/lib/os-release` changes the Buildroot revision, not the base release. One `/etc/shadow` record differs; the snapshots alone do not establish a change to interactive login behavior.
+The `md5_file_info.txt` download path (`0x430440`) retries failed chunks up to three attempts with a 10 s timeout and 2 s between attempts. The scripts under `/etc/ota_bin` did not change. Timezone updates now use a temporary file. One `/etc/shadow` record differs.
 
-The player still builds the [user discovery URL](https://discpick.fiio.net/ota_patch_user.json) from the OTA site. `0x4f9d14` downloads via a unique temporary file, checks for **1–65,536 bytes**, renames to `/usr/data/fiio/ota_patch.json` and processes `last_version`, `new_version` and HTTP(S) `patch_url` records. A separate download path (`0x430440`) uses `md5_file_info.txt`, checks each chunk, and now logs distinct download and MD5 failures with **up to three attempts**, a 10 s wget timeout and 2 s retry delay. Do not confuse that code path with the SHA-256 image records used to compare these OTAs. The scripts under `/etc/ota_bin` themselves did not change. Timezone handling also gains a temporary `/usr/data/localtime.XXXXXX` path in place of the older shell-copy template.
-
-### Changed bytes without a demonstrated feature change
+### Build and packaging differences
 
 | Paths | Finding |
 |---|---|
-| `usr/bin/bluetoothd`, `usr/libexec/bluetooth/bluetoothd`, `usr/project/bluetoothd` | Three matching copies per build, BlueZ 5.54. Same 652,704-byte code size, 2,987 procedure descriptors shifted by 32 bytes, no opcode change identified; consistent with relinking. |
+| `module_driver/bcmdhd.ko` | Only the build ID and compilation timestamp changed. |
+| `BCM43438_A1.cal`, `nvram_ap6212a.txt` | Line endings only in the Git snapshots. |
+| `libswresample.so.3.5.100`, `libfdk-aac.so.2.0.1` | Build flags or dates changed. Export names, function sizes and `.text` sizes match. |
+| `bluetoothd` in `usr/bin`, `usr/libexec/bluetooth` and `usr/project` | BlueZ 5.54. All 2,987 procedure descriptors shifted by 32 bytes; no opcode changes found. |
 | `bin/busybox`, `usr/bin/ntpdate`, `usr/sbin/ntpd`, `usr/bin/speexdec`, `usr/bin/speexenc`, `usr/bin/zlog-chk-conf`, `usr/lib/libcrypto.so.1.1` | Differences confined to build date/time strings. BusyBox 1.31.1, NTP 4.2.8p14, zlog 1.2.12 and OpenSSL 1.1.1f remain. |
 | `usr/lib/libical.so.1.0.1` | Same 32 enum/name records reordered at file offset `0x3f970`; no code change. |
 
-## 11. Reproduction and limits
+## Reproducing the diff
 
-The following is sufficient to reproduce the **tree** inventory in a clone containing both snapshot commits. Using the commit IDs avoids ambiguity between version branches and release tags, and a two-tree diff does not require a shared history.
+In a clone of the [firmware archive](https://github.com/linuxct/snowsky-disc-firmware-archive), use commit IDs to disambiguate branches and release tags:
 
 ```sh
 old=ba9c31044da775113190afd9ec4cfc1724a3258a
@@ -355,7 +278,10 @@ git diff --ignore-cr-at-eol "$old" "$new" -- lib/firmware/wifi_bcm
 git diff "$old" "$new" -- etc/init.d usr/project/fiio_init.sh usr/project/config/ui/set_menu
 ```
 
-Plaintext image SHA-256 values from the OTA records:
+<details>
+<summary>Decrypted image SHA-256 hashes</summary>
+
+Both assembled main kernels matched the OTA records. The [2.57](https://discpick.fiio.net/v257/recovery/ota_v18/ota_update.in.enc) and [2.73](https://discpick.fiio.net/v273/recovery/ota_v18/ota_update.in.enc) recovery manifests list identical images.
 
 | Image | SHA-256 |
 |---|---|
@@ -366,4 +292,4 @@ Plaintext image SHA-256 values from the OTA records:
 | Both recovery `xImage` | `9561ccb7ad1bd752eb421509847760a5a88d4ccb49c8a75eb6710b1e9aaf9113` |
 | Both recovery rootfs | `73b0f8e834d36c0fae9b23f8832df59195bd0f4252a42a1afe4dd15ce0898780` |
 
-**Not established by these images:** official SDK licensing or API stability, the vendor's exact development toolchain, hardware-tested default volume and DAC channel order, touch orientation across rotations, network availability during an app session, or which optional services will be enabled in a later build. The first useful on-device test is a silent app with both safety defaults left on: verify registration, working directory, screen/input, long-press return, and that uninstall leaves the card directory intact. Test audio separately at a controlled level.
+</details>
