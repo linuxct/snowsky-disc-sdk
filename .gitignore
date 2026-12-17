@@ -1,0 +1,5 @@
+/.build/
+/card/
+/*.ppm
+/*.zip
+/*.core
