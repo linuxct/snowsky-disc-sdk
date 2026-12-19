@@ -9,6 +9,15 @@ void screen_clear(void);
 int fb_clear(void);
 /* Centered 5x7 ASCII, uppercase, RGB color 0xRRGGBB. Keep within the circle. */
 void screen_text(int center, int top, int scale, unsigned color, const char *s);
+/* Render a 5x7 ASCII string (scale 2) into a caller-provided wide pixel
+ * buffer (each 32-bit word = one 2px screen column, 7-bit glyph bitmap) for
+ * use as a marquee source. Returns words written. */
+int screen_text_buf(unsigned *buf, int bufw, const char *s);
+/* Blit a width-window of an off-screen text buffer (packed 32-bit pixels per
+ * column) into a y-band of the visible image, clipped to the circle. Used for
+ * a scrolling/marquee text line. Returns columns drawn. */
+int screen_blit(const unsigned *buf, int bufw, int start, int winw, int top,
+                unsigned color);
 int screen_show(int rotated); /* 1 = rotate by 180 degrees; returns 0 on success */
 int screen_preview(void);     /* write the logical image to stdout as a PPM */
 

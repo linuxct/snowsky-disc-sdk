@@ -75,6 +75,63 @@ void screen_clear(void) {
     }
 }
 
+/* Render a 5x7 ASCII string (scale 2) into a caller-provided wide pixel
+ * buffer instead of the visible image. The buffer is an array of 32-bit
+ * words; each word is one 2px-wide screen column holding a 7-bit vertical
+ * glyph bitmap (top pixel in the low bit, same encoding as glyph[]);
+ * background/gap columns are 0. This pre-renders a long marquee source that
+ * screen_blit then scrolls. bufw is the buffer size in words. Returns the
+ * number of words written. */
+int screen_text_buf(unsigned *buf, int bufw, const char *s) {
+    if (!buf || bufw <= 0) return 0;
+    int w = 0;
+    for (; *s && w + 6 <= bufw; ++s, w += 6) {
+        unsigned ch = (unsigned char)*s;
+        if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+        if (ch >= 128) { w += 6; continue; } /* gap: words already 0 */
+        const unsigned char *columns = glyph[ch];
+        for (int i = 0; i < 5 && w + i < bufw; ++i) {
+            unsigned word = 0;
+            for (int j = 0; j < 7; ++j)
+                if (columns[i] & (1u << j)) word |= (1u << j);
+            buf[w + i] = word;
+        }
+        /* the 6th word of each glyph stays 0 (inter-glyph gap) */
+    }
+    return w;
+}
+
+/* Blit a width-window of an off-screen text buffer into a y-band of the
+ * visible image, starting at buffer word start. This is the primitive for a
+ * scrolling (marquee) text line: the caller renders the full string into a
+ * wide buffer once (screen_text_buf), then advances start to scroll. Each
+ * buffer word is one 2px-wide screen column; the window is winw words wide and
+ * centered on the screen. Every pixel is kept inside the circle, so a long
+ * name never spills past the round edge. Returns the number of words drawn. */
+int screen_blit(const unsigned *buf, int bufw, int start, int winw, int top,
+                unsigned color) {
+    if (!buf || bufw <= 0 || winw <= 0 || start < 0 || top < 0 ||
+        top + 14 > SIDE) return 0;
+    int drawn = 0;
+    for (int i = 0; i < winw && start + i < bufw; ++i) {
+        int x = 180 - winw + i; /* window centered: left edge at 180-winw */
+        if (x < 0 || x >= SIDE) continue;
+        unsigned c = buf[start + i];
+        if (!c) continue; /* background column: leave the circle as-is */
+        for (int gy = 0; gy < 7; ++gy)
+            for (int gx = 0; gx < 2; ++gx)
+                if (c & (1u << gy)) {
+                    int px = x + gx, py = top + gy * 2;
+                    if (px < 0 || px >= SIDE || py < 0 || py >= SIDE) continue;
+                    int dx = 2*px - 359, dy = 2*py - 359;
+                    if (dx*dx + dy*dy > 360*360) continue; /* outside circle */
+                    image[py][px] = color;
+                }
+        drawn++;
+    }
+    return drawn;
+}
+
 static int valid(struct field f, unsigned bits) {
     return !f.msb_right && f.length <= 8 && f.offset <= bits - f.length;
 }
