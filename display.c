@@ -28,6 +28,7 @@ static const unsigned char glyph[128][5] = {
     ['3']={34,65,73,73,54}, ['4']={24,20,18,127,16}, ['5']={39,69,69,69,57},
     ['6']={62,73,73,73,50}, ['7']={1,113,9,5,3}, ['8']={54,73,73,73,54},
     ['9']={38,73,73,73,62}, ['.']={0,96,96,0,0}, ['-']={8,8,8,8,8},
+    ['+']={0,8,28,8,0},
     ['%']={35,19,8,100,98}, ['A']={126,9,9,9,126}, ['B']={127,73,73,73,54},
     ['C']={62,65,65,65,34}, ['D']={127,65,65,65,62}, ['E']={127,73,73,73,65},
     ['F']={127,9,9,9,1}, ['G']={62,65,73,73,58}, ['H']={127,8,8,8,127},
@@ -73,6 +74,45 @@ void screen_clear(void) {
     }
 }
 
+static int valid(struct field f, unsigned bits) {
+    return !f.msb_right && f.length <= 8 && f.offset <= bits - f.length;
+}
+
+static unsigned channel(unsigned value, struct field f) {
+    if (!f.length) return 0;
+    return ((value & 255) >> (8 - f.length)) << f.offset;
+}
+
+/* Blank the physical framebuffer right now, ignoring the in-memory image.
+ * This is the first thing a program does on boot so a stale frame from the
+ * previous session never lingers while slow work (SD mount, hashing) runs. */
+int fb_clear(void) {
+    int fd = open("/dev/fb0", 2);
+    if (fd < 0) return 1;
+    struct screen s;
+    struct fixed f;
+    if (ioctl(fd, 0x4600, &s) || ioctl(fd, 0x4602, &f)) { close(fd); return 1; }
+    if (s.width != SIDE || s.height != SIDE || (s.bpp != 16 && s.bpp != 32) ||
+        !valid(s.r, s.bpp) || !valid(s.g, s.bpp) || !valid(s.b, s.bpp) ||
+        !valid(s.alpha, s.bpp)) { close(fd); return 1; }
+    unsigned bytes = s.bpp / 8;
+    if (f.stride < SIDE * bytes || f.stride % bytes || s.x > f.stride / bytes - SIDE ||
+        f.size / f.stride < SIDE || s.y > f.size / f.stride - SIDE) { close(fd); return 1; }
+    unsigned char *fb = mmap(0, f.size, 3, 1, fd, 0);
+    if (fb == (void *)-1) { close(fd); return 1; }
+    unsigned pixel = 0; /* transparent black */
+    for (int y = 0; y < SIDE; ++y) {
+        unsigned char *row = fb + (s.y + y) * f.stride + s.x * bytes;
+        for (int x = 0; x < SIDE; ++x) {
+            if (bytes == 4) ((unsigned *)row)[x] = pixel;
+            else ((unsigned short *)row)[x] = (unsigned short)pixel;
+        }
+    }
+    munmap(fb, f.size);
+    close(fd);
+    return 0;
+}
+
 /* Render the same frame to stdout for documentation, never opening devices. */
 int screen_preview(void) {
     static const char header[] = "P6\n360 360\n255\n";
@@ -88,15 +128,6 @@ int screen_preview(void) {
         if (write(1, row, sizeof row) != (int)sizeof row) return 1;
     }
     return 0;
-}
-
-static int valid(struct field f, unsigned bits) {
-    return !f.msb_right && f.length <= 8 && f.offset <= bits - f.length;
-}
-
-static unsigned channel(unsigned value, struct field f) {
-    if (!f.length) return 0;
-    return ((value & 255) >> (8 - f.length)) << f.offset;
 }
 
 static int display(int fd, int rotated) {
