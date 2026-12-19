@@ -113,8 +113,15 @@ int screen_blit(const unsigned *buf, int bufw, int start, int winw, int top,
     if (!buf || bufw <= 0 || winw <= 0 || start < 0 || top < 0 ||
         top + 14 > SIDE) return 0;
     int drawn = 0;
+    /* Each buffer word is one 2px-wide screen column (scale 2). The window is
+     * winw words = winw*2 pixels wide, centered on the screen (x=180), so its
+     * left pixel edge is 180 - winw*2/2 = 180 - winw. Column i (0-based) maps
+     * to pixel x = (180 - winw) + 2*i. The caller must pass a winw whose
+     * pixel width (winw*2) fits the circle's chord at this y, or glyphs get
+     * cut at the border; the per-pixel circle test below then clips anything
+     * that still spills. */
     for (int i = 0; i < winw && start + i < bufw; ++i) {
-        int x = 180 - winw + i; /* window centered: left edge at 180-winw */
+        int x = (180 - winw) + 2 * i;
         if (x < 0 || x >= SIDE) continue;
         unsigned c = buf[start + i];
         if (!c) continue; /* background column: leave the circle as-is */
