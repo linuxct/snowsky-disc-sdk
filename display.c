@@ -118,15 +118,19 @@ int screen_blit(const unsigned *buf, int bufw, int start, int winw, int top,
         if (x < 0 || x >= SIDE) continue;
         unsigned c = buf[start + i];
         if (!c) continue; /* background column: leave the circle as-is */
-        for (int gy = 0; gy < 7; ++gy)
-            for (int gx = 0; gx < 2; ++gx)
-                if (c & (1u << gy)) {
-                    int px = x + gx, py = top + gy * 2;
+        /* scale 2: each glyph pixel becomes a solid 2x2 block, mirroring
+         * screen_text's scaling so glyphs are solid, not striped. */
+        for (int gy = 0; gy < 7; ++gy) {
+            if (!(c & (1u << gy))) continue;
+            for (int dy = 0; dy < 2; ++dy)
+                for (int gx = 0; gx < 2; ++gx) {
+                    int px = x + gx, py = top + gy * 2 + dy;
                     if (px < 0 || px >= SIDE || py < 0 || py >= SIDE) continue;
-                    int dx = 2*px - 359, dy = 2*py - 359;
-                    if (dx*dx + dy*dy > 360*360) continue; /* outside circle */
+                    int dx = 2*px - 359, dy2 = 2*py - 359;
+                    if (dx*dx + dy2*dy2 > 360*360) continue; /* outside circle */
                     image[py][px] = color;
                 }
+        }
         drawn++;
     }
     return drawn;
