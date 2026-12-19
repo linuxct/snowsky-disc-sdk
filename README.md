@@ -4,7 +4,7 @@ Unofficial C SDK reverse engineered from stock firmware 2.73. Tested under QEMU,
 
 ## Install an app
 
-1. [Download the examples](https://github.com/linuxct/snowsky-disc-sdk/releases/download/v0.1.0/snowsky-disc-sdk-2.73.zip) and extract the ZIP.
+1. [Download the examples](https://github.com/linuxct/snowsky-disc-sdk/releases/latest/download/snowsky-disc-sdk-2.73.zip) and extract the ZIP.
 2. Copy `card/HelloWorld` or `card/DiscInfo` to your microSD card.
 3. Open the folder in the DISC's file browser, install the app and launch it from the home screen.
 
