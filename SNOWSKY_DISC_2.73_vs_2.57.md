@@ -24,12 +24,12 @@ The rootfs diff covers 52 paths: 47 modified, 5 added, none deleted. The additio
 
 ## App manifest
 
-The file browser looks for `app.json` in the current directory under `/tmp/sdcard/`. The smallest app consists of two files: an executable named `hello` and this manifest:
+The file browser looks for `app.json` in the current directory under `/tmp/sdcard/`. The Hello World example consists of two files: an executable named `disc-hello-world-applet` and this manifest:
 
 ```json
 {
   "schema_version": 1,
-  "executable": "hello"
+  "executable": "disc-hello-world-applet"
 }
 ```
 
@@ -62,7 +62,7 @@ Invalid names and icons fall back to their defaults. Invalid `audio_mode`, `powe
 
 1. [`mq_ui`](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/bin/mq_ui) (`0x43611c`) publishes `/run/fiio-apps/launch` using a temporary file and `link()`. The four lines are the absolute executable path, audio mode, `power_manage` and `long_press_exit`. A pending request cannot be overwritten.
 2. [`fiio_init.sh`](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/project/fiio_init.sh#L40-L192) checks the mount, directory and executable, then stops the stock UI and player by PID. It also stops `udhcpc`, `wpa_supplicant`, `curl`, `wget`, `bluetoothd`, `bluealsa` and `brcm_patchram_plus`.
-3. The script changes to the app directory and starts a new [`mq_player`](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/bin/mq_player) as the host. For the example above: `mq_player --app ./hello self y y`. The host (`0x52d700`) calls `execl(path, path, NULL)`. The app receives only `argv[0]`, not the host options. Relative asset paths work; the app directory is not in `LD_LIBRARY_PATH`.
+3. The script changes to the app directory and starts a new [`mq_player`](https://github.com/linuxct/snowsky-disc-firmware-archive/blob/1eda2e180b2697ed3a9184ac67c79c9ded631c1f/usr/bin/mq_player) as the host. For the example above: `mq_player --app ./disc-hello-world-applet self y y`. The host (`0x52d700`) calls `execl(path, path, NULL)`. The app receives only `argv[0]`, not the host options. Relative asset paths work; the app directory is not in `LD_LIBRARY_PATH`.
 4. The script feeds the watchdog. The host monitors the child with `waitid` and handles the selected services below. On exit it sends `SIGTERM` to the app's process group, then `SIGKILL` after up to one second. The child also requests `SIGKILL` if the host dies.
 5. The script logs the result to `/usr/data/fiio/log/process_failed.txt` and restarts the stock pair. `FIIO_UI_STARTUP_REASON=third_party_return` skips the boot animation (`mq_ui` `0x495544`).
 
